@@ -177,14 +177,37 @@ int cinema_media_seek(CinemaMedia *m, int64_t position) {
     return 1;
 }
 
-int cinema_media_set_playing(CinemaMedia *m, int playing) {
-    if (m->failed)
+int cinema_media_set_playing(CinemaMedia *m, int playing, double *position,
+                             char *message, size_t size) {
+    if (m->failed) {
+        g_strlcpy(message, m->error, size);
         return 0;
-    if (playing && m->ended && !cinema_media_seek(m, 0))
+    }
+    if (playing && m->ended && !cinema_media_seek(m, 0)) {
+        g_strlcpy(message, "Cannot seek to the start for replay", size);
         return 0;
+    }
     GstState state = playing && !m->buffering ? GST_STATE_PLAYING : GST_STATE_PAUSED;
-    if (gst_element_set_state(m->playbin, state) == GST_STATE_CHANGE_FAILURE)
+    if (gst_element_set_state(m->playbin, state) == GST_STATE_CHANGE_FAILURE) {
+        g_snprintf(message, size, "GStreamer rejected playback state %s", gst_element_state_get_name(state));
         return 0;
+    }
+    if (!playing) {
+        GstState actual, pending;
+        GstStateChangeReturn result = gst_element_get_state(m->playbin, &actual, &pending, 4 * GST_SECOND);
+        if (result != GST_STATE_CHANGE_SUCCESS || actual != GST_STATE_PAUSED) {
+            g_snprintf(message, size, "Pause did not complete: result=%d state=%s pending=%s",
+                       result, gst_element_state_get_name(actual), gst_element_state_get_name(pending));
+            return 0;
+        }
+    }
+    gint64 now;
+    if (!gst_element_query_position(m->playbin, GST_FORMAT_TIME, &now) || now < 0) {
+        g_strlcpy(message, "Cannot query playback position after state change", size);
+        return 0;
+    }
+    m->position = now;
+    *position = (double)now / GST_SECOND;
     m->playing = playing;
     m->next_query = 0;
     return 1;
@@ -355,6 +378,13 @@ static void pull_frame(CinemaMedia *m, CinemaUpdate *out) {
     out->height = drm.vinfo.height;
     out->fourcc = drm.drm_fourcc;
     out->modifier = drm.drm_modifier;
+    if (!m->decoder[0])
+        g_printerr("XR_CINEMA_NV12_EXPORT modifier=0x%016" G_GINT64_MODIFIER "x "
+                   "width=%u height=%u fd0=%d offset0=%" G_GUINT64_FORMAT " stride0=%u "
+                   "fd1=%d offset1=%" G_GUINT64_FORMAT " stride1=%u\n",
+                   out->modifier, out->width, out->height,
+                   out->planes[0].fd, out->planes[0].offset, out->planes[0].stride,
+                   out->planes[1].fd, out->planes[1].offset, out->planes[1].stride);
     out->display_aspect = (double)out->width / out->height;
     if (drm.vinfo.par_n > 0 && drm.vinfo.par_d > 0)
         out->display_aspect *= (double)drm.vinfo.par_n / drm.vinfo.par_d;

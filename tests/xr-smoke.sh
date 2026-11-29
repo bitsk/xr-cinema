@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run under Linux with Monado service, OpenXR loader, Mesa lavapipe, Python 3
+# Run under Linux with Monado service, OpenXR loader, a DMA-BUF-capable Vulkan ICD, Python 3
 # and a working GStreamer installation. ffmpeg is used only without a clip.
 set -euo pipefail
 if (( $# < 1 || $# > 2 )); then
@@ -37,15 +37,16 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 export XR_RUNTIME_JSON=${MONADO_MANIFEST:-$(find /usr/share/openxr/1 -iname '*monado*.json' -print -quit)}
-export VK_DRIVER_FILES=${LAVAPIPE_ICD:-$(find /usr/share/vulkan/icd.d -iname 'lvp_icd*.json' -print -quit)}
-[[ -r "$XR_RUNTIME_JSON" && -r "$VK_DRIVER_FILES" ]] || {
-    echo "Missing Monado or lavapipe manifest. Set MONADO_MANIFEST and LAVAPIPE_ICD." >&2
+if [[ -n "${VULKAN_ICD:-}" ]]; then export VK_DRIVER_FILES="$VULKAN_ICD"; fi
+[[ -r "$XR_RUNTIME_JSON" && ( -z "${VK_DRIVER_FILES:-}" || -r "$VK_DRIVER_FILES" ) ]] || {
+    echo "Missing Monado or selected Vulkan ICD manifest. Set MONADO_MANIFEST and VULKAN_ICD." >&2
     exit 2
 }
 if [[ -z "$clip" ]]; then
-    clip="$work/pattern.webm"
+    clip="$work/pattern.mkv"
     ffmpeg -hide_banner -loglevel error -nostdin -f lavfi -i testsrc2=size=128x64:rate=12 \
-        -f lavfi -i sine=frequency=400 -t 12 -c:v libvpx -c:a libvorbis "$clip"
+        -f lavfi -i sine=frequency=400 -t 12 -c:v libx264 -pix_fmt yuv420p \
+        -color_primaries bt709 -color_trc bt709 -colorspace bt709 -c:a libvorbis "$clip"
 fi
 clip=$(realpath "$clip")
 test -r "$clip"

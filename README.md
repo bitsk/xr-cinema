@@ -22,7 +22,6 @@ allocations fail explicitly instead of being repacked.
 the exact `xr-app-sdk` source commit in Cargo.lock; this application has no second
 wire definition. Command meanings and socket permissions are unchanged.
 
-
 openKylin XR 的原生空间视频播放器。Rust 驱动 OpenXR 帧循环、手柄输入和 Vulkan 渲染，GStreamer 负责本地影片解码与音视频同步。影院带有阶梯座椅、壁灯和银幕，也可切换到暗场。银幕下沿的控制栏采用深墨蓝玻璃、桌面焦点蓝和 Noto Sans CJK SC 字体，片库与画面设置从栏上展开。
 
 ![空间影院的 Vulkan 单眼渲染，右手柄射线指向播放键](docs/controllers-preview.png)
@@ -112,7 +111,7 @@ xr-cinema ctl '{"op":"status"}'
 | `previous` / `next` | 切换列表中的影片 |
 | `recenter` / `quit` | 在有效头部姿态下重设正前方，或退出播放器 |
 
-初始化期间即可查询 `status`。等 `state.ready` 为 true 后再发送控制命令。时间以秒计。`duration:null` 表示片长尚未知，`video_size` 为解码帧的像素宽高。`open` 成功表示管线已接受文件。Agent 可轮询 `status`，通过 `decoded_frames > 0` 确认取得了视频帧，通过 `state.error` 获取异步解码错误。`submitted_frames` 记录本次 OpenXR 会话成功提交双眼投影层的次数。
+初始化期间即可查询 `status`。等 `state.ready` 为 true 后再发送控制命令。时间以秒计。`duration:null` 表示片长尚未知，`video_size` 为解码帧的像素宽高。`open` 成功表示管线已接受文件。Agent 可轮询 `status`，通过 `decoded_frames > 0` 确认取得了视频帧，零拷贝解码或导入失败会立即退出并在标准错误输出具体原因；不能把 `open` 成功视为首帧已经验证。`submitted_frames` 记录本次 OpenXR 会话成功提交双眼投影层的次数。
 
 `status` 回复还包含 `state.controllers`，按左手、右手排列。每项的 `model_visible`、`ray`（`null`、`idle`、`hover` 或 `pressed`）和 `active_pointer` 可用于检查最近一次双眼提交时的手柄与指向状态。
 
@@ -122,12 +121,12 @@ xr-cinema ctl '{"op":"status"}'
 
 ```sh
 sudo apt install build-essential pkg-config glslang-tools libcairo2-dev libpango1.0-dev \
-  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libdrm-dev
 cargo build --release --locked
 sh packaging/package.sh xr-cinema_0.3.0_$(dpkg --print-architecture).deb target/release/xr-cinema
 ```
 
-构建会把 GLSL 编译为 SPIR-V 并嵌入程序。打包脚本按实际 ELF 识别架构，同时安装桌面入口、会话切换工具和示例片。音视频格式支持取决于已安装的 GStreamer 解码插件。
+构建会把 GLSL 编译为 SPIR-V 并嵌入程序。打包脚本按实际 ELF 识别架构，同时安装桌面入口、会话切换工具和示例片。音频格式取决于已安装的 GStreamer 插件；视频格式必须有可协商 NV12 DMA-BUF 的 V4L2 硬解。
 
 ```sh
 cargo test --locked
@@ -138,9 +137,9 @@ bash tests/xr-smoke.sh target/release/xr-cinema assets/环行星.webm
 python3 tests/demos.py target/release/xr-cinema assets/demos/catalog.json
 ```
 
-媒体回归需要 FFmpeg 与 VP8/Vorbis 插件，像素回读需要 Vulkan ICD。端到端脚本使用独立的 Monado 服务、Mesa lavapipe、Python 3，以及无显示器时的 Xvfb。单独开发控制端时可运行 `XR_CINEMA_AUDIO_SINK=fakesink xr-cinema --headless --demo`。
+媒体回归需要 FFmpeg、V4L2 H.264 硬解与 NV12 DMA-BUF 导出；固定片源使用显式 BT709 元数据。离屏 RGBA 像素回归保留原有阈值。端到端脚本需要可导入 DMA-BUF 的实际 Vulkan ICD、独立 Monado 服务和 Python 3；模拟头显仅验证 OpenXR 提交语义。单独开发控制端可运行 `XR_CINEMA_AUDIO_SINK=fakesink xr-cinema --headless VIDEO.mp4`。
 
-**性能路径。** GStreamer 依照系统插件优先级选择可协商的解码器，按播放时钟呈现，视频队列最多保留一帧。连续 RGBA 帧直接映射 GStreamer 样本，Vulkan 仅在收到新帧时写入复用的上传缓冲，双眼共享源纹理。头部姿态按 OpenXR 预测显示时间更新，文字与面板在独立线程按需绘制。当前实现仍有 RGBA 转换和 GPU 上传开销，硬件解码器、片源分辨率和头显刷新率都影响实际吞吐量。
+**性能路径。** GStreamer 仅选择 V4L2 视频硬解，按原有音频时钟呈现，视频队列最多保留一帧。NV12 帧通过 DMA-BUF 原位导入，双眼直接共享 YCbCr 采样图像；不映射视频像素，不做 CPU RGBA 转换或视频 staging 上传。SHM、软解和像素回读均不作为该路径的错误回退。文字与面板仍在独立线程按需绘制；面板自身的像素更新与视频导入分别计量，不能据此推断整帧无任何 CPU 渲染。实际 GPU/功耗与视觉收益仍需目标验证层和实机对照。
 
 **硬件解码诊断。** 安装包依赖 `gstreamer1.0-plugins-bad` 中的 H.264/H.265 解析器。MP4 的 AVC/HEVC 码流需要解析器转换为 Venus 等 V4L2 解码器接受的 byte-stream / AU 格式，只有软件解码插件并不足以建立硬解管线。取得第一帧后，`ctl status` 的 `state.decoder` 报告实际视频解码器的 `factory`、`hardware` 分类和可用的 `device` 路径，日志也输出 `XR_CINEMA_DECODER`。该信息取自当前管线中的解码器；设备硬解验收还需核实对应 V4L2 节点、输出帧和播放表现。
 

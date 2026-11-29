@@ -197,7 +197,8 @@ impl App {
             }
             Command::Play | Command::Pause => {
                 let playing = matches!(cmd, Command::Play);
-                self.media
+                self.status.position = self
+                    .media
                     .set_playing(playing)
                     .map_err(anyhow::Error::msg)?;
                 self.status.playing = playing;
@@ -476,7 +477,9 @@ impl App {
                     Ok(serde_json::to_value(&self.status)?)
                 })
                 .map_err(|e| e.to_string());
-            let _ = req.reply.send(response);
+            if let Err(error) = req.reply.send(response) {
+                eprintln!("xr-app-control.v1 command completed after client disconnected: {error}");
+            }
         }
         if self.headless || !self.status.panel_visible {
             return Ok(());

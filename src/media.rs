@@ -44,7 +44,13 @@ unsafe extern "C" {
         size: usize,
     ) -> *mut c_void;
     fn cinema_media_free(media: *mut c_void);
-    fn cinema_media_set_playing(media: *mut c_void, playing: c_int) -> c_int;
+    fn cinema_media_set_playing(
+        media: *mut c_void,
+        playing: c_int,
+        position: *mut f64,
+        message: *mut c_char,
+        size: usize,
+    ) -> c_int;
     fn cinema_media_seek(media: *mut c_void, nanoseconds: i64) -> c_int;
     fn cinema_media_set_volume(media: *mut c_void, volume: f64);
     fn cinema_media_poll(media: *mut c_void, update: *mut NativeUpdate);
@@ -177,11 +183,22 @@ impl Media {
             .ok_or_else(|| "No video is open".into())
     }
 
-    pub fn set_playing(&mut self, playing: bool) -> Result<(), String> {
-        if unsafe { cinema_media_set_playing(self.handle()?, playing.into()) } == 0 {
-            return Err("Cannot change playback state".into());
+    pub fn set_playing(&mut self, playing: bool) -> Result<f64, String> {
+        let mut error = [0; 1024];
+        let mut position = 0.0;
+        if unsafe {
+            cinema_media_set_playing(
+                self.handle()?,
+                playing.into(),
+                &mut position,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        } == 0
+        {
+            return Err(message(&error));
         }
-        Ok(())
+        Ok(position)
     }
 
     pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
