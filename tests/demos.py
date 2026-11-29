@@ -19,7 +19,7 @@ def main(binary, catalog):
         player = subprocess.Popen([binary, "--headless", "--library", runtime], env=env)
 
         def command(op, **args):
-            request = {"version": 1, "id": "gallery-test", "command": {"op": op, **args}}
+            request = {"protocol": "xr-app-control.v1", "id": "gallery-test", "command": {"op": op, **args}}
             with socket.socket(socket.AF_UNIX) as connection:
                 connection.settimeout(8)
                 connection.connect(str(path))

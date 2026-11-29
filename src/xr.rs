@@ -49,7 +49,9 @@ struct Graphics {
 impl Drop for Graphics {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
+            if let Err(error) = self.device.device_wait_idle() {
+                eprintln!("waiting for cinema Vulkan device during shutdown: {error:?}");
+            }
             self.device.destroy_device(None);
         }
     }
@@ -72,7 +74,12 @@ impl Graphics {
             );
             let required = requirements.min_api_version_supported;
             let version = xr::Version::new(required.major(), required.minor(), 0)
-                .max(xr::Version::new(1, 0, 0));
+                .max(xr::Version::new(1, 1, 0));
+            ensure!(
+                version <= requirements.max_api_version_supported,
+                "NV12 sampling requires Vulkan {version}, above runtime maximum {}",
+                requirements.max_api_version_supported
+            );
             ensure!(
                 version <= loader_version,
                 "OpenXR requires Vulkan {version}, loader offers {loader_version}"
@@ -113,7 +120,35 @@ impl Graphics {
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
                 .queue_priorities(&priorities)];
-            let create = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+            let extensions = [
+                ash::khr::external_memory_fd::NAME,
+                ash::ext::external_memory_dma_buf::NAME,
+                ash::ext::image_drm_format_modifier::NAME,
+                ash::ext::queue_family_foreign::NAME,
+            ];
+            let available = host.api.enumerate_device_extension_properties(physical)?;
+            for extension in extensions {
+                ensure!(
+                    available
+                        .iter()
+                        .any(|p| CStr::from_ptr(p.extension_name.as_ptr()) == extension),
+                    "NV12 zero-copy requires Vulkan extension {}",
+                    extension.to_string_lossy()
+                );
+            }
+            let mut ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
+            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut ycbcr);
+            host.api
+                .get_physical_device_features2(physical, &mut features);
+            ensure!(
+                ycbcr.sampler_ycbcr_conversion != 0,
+                "Vulkan samplerYcbcrConversion feature is unavailable"
+            );
+            let names = extensions.map(|extension| extension.as_ptr());
+            let create = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_extension_names(&names)
+                .push_next(&mut ycbcr);
             let handle = instance
                 .create_vulkan_device(
                     system,
@@ -347,6 +382,7 @@ pub fn run(app: &mut App) -> Result<()> {
                 _ => {}
             }
         }
+        renderer.complete()?;
         app.tick()?;
         recenter |= app.take_recenter();
         if app.shutdown_requested() && !exiting {
@@ -363,7 +399,7 @@ pub fn run(app: &mut App) -> Result<()> {
         let frame = waiter.wait()?;
         stream.begin()?;
         let time = frame.predicted_display_time;
-        if !frame.should_render || exiting {
+        if !frame.should_render || exiting || !app.has_panel() {
             input.reset(app);
             stream.end(time, blend, &[])?;
             continue;
@@ -408,7 +444,7 @@ pub fn run(app: &mut App) -> Result<()> {
             }
         };
         chains[1].wait_image(xr::Duration::INFINITE)?;
-        let painted = renderer.render(
+        let painted = renderer.render_nv12(
             [offsets[0] + left as usize, offsets[1] + right as usize],
             [eye(&views[0]), eye(&views[1])],
             settings,

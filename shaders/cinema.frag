@@ -2,7 +2,9 @@
 
 layout(location = 0) in vec3 viewRay;
 layout(location = 0) out vec4 fragment;
+#ifdef NV12_VIDEO
 layout(binding = 0) uniform sampler2D video;
+#endif
 layout(binding = 1) uniform sampler2D hud;
 layout(push_constant) uniform View {
     vec4 rotation;
@@ -23,12 +25,22 @@ vec3 sceneColor(vec3 srgb) {
 
 // UVs use a top-left origin in the decoded frame, HUD and controller hit test.
 vec3 sampleVideo(vec2 uv) {
+#ifdef NV12_VIDEO
     vec2 scale = vec2(1.0);
     if (pc.mode.y == 1) scale.x = 0.5;
     if (pc.mode.y == 2) scale.y = 0.5;
     vec2 margin = 0.5 / vec2(textureSize(video, 0));
     vec2 start = (1.0 - scale) * float(pc.mode.z);
-    return texture(video, start + clamp(uv * scale, margin, max(margin, scale - margin))).rgb;
+    vec3 color = texture(video, start + clamp(uv * scale, margin, max(margin, scale - margin))).rgb;
+    if (pc.display.w < 0.5) return color;
+    if (pc.display.z < 1.5)
+        return mix(color / 4.5, pow((color + 0.099) / 1.099, vec3(1.0 / 0.45)),
+                   greaterThanEqual(color, vec3(0.081)));
+    return mix(color / 12.92, pow((color + 0.055) / 1.055, vec3(2.4)),
+               greaterThan(color, vec3(0.04045)));
+#else
+    return sceneColor(vec3(0.011, 0.017, 0.028));
+#endif
 }
 
 vec3 auditorium(vec3 o, vec3 d) {

@@ -1,18 +1,29 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::NonNull;
-use std::slice;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DmaPlane {
+    pub fd: i32,
+    pub stride: u32,
+    pub offset: u64,
+}
 
 #[repr(C)]
 #[derive(Default)]
 struct NativeUpdate {
     sample: *mut c_void,
-    pixels: *const u8,
     width: u32,
     height: u32,
-    stride: i32,
+    fourcc: u32,
+    modifier: u64,
+    planes: [DmaPlane; 2],
+    matrix: u32,
+    full_range: u32,
+    chroma_cosited: u32,
+    transfer: u32,
     display_aspect: f64,
     position: f64,
     duration: f64,
@@ -48,75 +59,38 @@ impl Drop for Sample {
     }
 }
 
-enum Storage {
-    // Own the mapped GstSample for precisely as long as the slice is available.
-    Mapped {
-        _sample: Sample,
-        pixels: NonNull<u8>,
-        length: usize,
-    },
-    Packed(Vec<u8>),
-}
-
-pub struct FramePixels(Storage);
-
-impl Deref for FramePixels {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match &self.0 {
-            Storage::Mapped { pixels, length, .. } => unsafe {
-                slice::from_raw_parts(pixels.as_ptr(), *length)
-            },
-            Storage::Packed(data) => data,
-        }
-    }
-}
-
+/// An unmapped V4L2 capture buffer. Its GstSample keeps the decoder from
+/// reusing the DMA-BUF while the renderer samples it. The XR loop waits for the
+/// preceding Vulkan fence before polling media or executing a seek/open command.
 pub struct VideoFrame {
+    _sample: Sample,
     pub width: u32,
     pub height: u32,
-    /// Display aspect of the packed frame, including the pixel aspect ratio.
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub planes: [DmaPlane; 2],
+    pub matrix: u32,
+    pub full_range: bool,
+    pub chroma_cosited: bool,
+    pub transfer: u32,
     pub display_aspect: f32,
-    pub rgba: FramePixels,
 }
 
 impl VideoFrame {
-    fn from_update(u: &NativeUpdate) -> Result<Option<Self>, String> {
-        let Some(handle) = NonNull::new(u.sample) else {
-            return Ok(None);
-        };
-        let sample = Sample(handle);
-        let pixels = NonNull::new(u.pixels.cast_mut()).ok_or("Missing video pixels")?;
-        let row = (u.width as usize).checked_mul(4).ok_or("Frame too wide")?;
-        let height = u.height as usize;
-        let pitch = u.stride.unsigned_abs() as usize;
-        let length = row.checked_mul(height).ok_or("Frame too large")?;
-        let span = pitch.checked_mul(height).ok_or("Frame pitch too large")?;
-        if row == 0 || height == 0 || row > pitch || span > isize::MAX as usize {
-            return Err("Invalid video frame layout".into());
-        }
-        let storage = if u.stride > 0 && pitch == row {
-            Storage::Mapped {
-                _sample: sample,
-                pixels,
-                length,
-            }
-        } else {
-            let mut data = Vec::new();
-            data.try_reserve_exact(length).map_err(|e| e.to_string())?;
-            for y in 0..height {
-                // gst_video_frame_map provides the address and signed stride of plane 0.
-                let start = unsafe { u.pixels.offset((y as isize) * (u.stride as isize)) };
-                data.extend_from_slice(unsafe { slice::from_raw_parts(start, row) });
-            }
-            Storage::Packed(data)
-        };
-        Ok(Some(Self {
+    fn from_update(u: &NativeUpdate) -> Option<Self> {
+        NonNull::new(u.sample).map(|sample| Self {
+            _sample: Sample(sample),
             width: u.width,
             height: u.height,
+            fourcc: u.fourcc,
+            modifier: u.modifier,
+            planes: u.planes,
+            matrix: u.matrix,
+            full_range: u.full_range != 0,
+            chroma_cosited: u.chroma_cosited != 0,
+            transfer: u.transfer,
             display_aspect: u.display_aspect as f32,
-            rgba: FramePixels(storage),
-        }))
+        })
     }
 }
 
@@ -192,6 +166,10 @@ impl Media {
         Ok(())
     }
 
+    pub fn close(&mut self) {
+        self.pipeline = None;
+    }
+
     fn handle(&self) -> Result<*mut c_void, String> {
         self.pipeline
             .as_ref()
@@ -260,14 +238,7 @@ impl Media {
                     .into_owned(),
             );
         }
-        match VideoFrame::from_update(&native) {
-            Ok(frame) => update.frame = frame,
-            Err(error) => {
-                self.pipeline = None;
-                update.playing = false;
-                update.error = Some(error);
-            }
-        }
+        update.frame = VideoFrame::from_update(&native);
         update
     }
 }
@@ -306,9 +277,9 @@ mod tests {
         }
     }
 
-    // Run with XR_CINEMA_AUDIO_SINK=fakesink cargo test video_playback -- --ignored.
+    // Run on a V4L2 decode target with XR_CINEMA_AUDIO_SINK=fakesink.
     #[test]
-    #[ignore = "requires ffmpeg plus GStreamer VP8/Vorbis/Matroska plugins"]
+    #[ignore = "requires ffmpeg, V4L2 H264 decoder and NV12 DMA-BUF export"]
     fn video_playback() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -317,7 +288,7 @@ mod tests {
         let temp =
             TempDir(std::env::temp_dir().join(format!("xr-cinema-{}-{nonce}", std::process::id())));
         fs::create_dir(&temp.0).unwrap();
-        let clip = temp.0.join("影院 #1.webm");
+        let clip = temp.0.join("影院 #1.mkv");
         let status = Command::new("ffmpeg")
             .args([
                 "-hide_banner",
@@ -337,7 +308,13 @@ mod tests {
                 "-vf",
                 "setsar=4/3",
                 "-c:v",
-                "libvpx",
+                "libx264",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-colorspace",
+                "bt709",
                 "-c:a",
                 "libvorbis",
             ])
@@ -357,10 +334,13 @@ mod tests {
         let first_frame = first.frame.unwrap();
         assert_eq!((first_frame.width, first_frame.height), (96, 64));
         assert!((first_frame.display_aspect - 2.0).abs() < 0.01);
-        assert_eq!(first_frame.rgba.len(), 96 * 64 * 4);
-        assert!(first_frame.rgba.chunks_exact(4).all(|p| p[3] == 255));
-        let first_pixels = first_frame.rgba.to_vec();
-        assert!(first_pixels.windows(2).any(|p| p[0] != p[1]));
+        assert_eq!(first_frame.fourcc, u32::from_le_bytes(*b"NV12"));
+        assert_eq!(first_frame.modifier, 0);
+        for plane in &first_frame.planes {
+            assert!(plane.stride >= 96);
+            assert!(unsafe { libc::fcntl(plane.fd, libc::F_GETFD) } >= 0);
+        }
+        drop(first_frame);
 
         wait_for(&mut media, |u| u.position >= 0.2);
         media.set_playing(false).unwrap();
@@ -373,7 +353,8 @@ mod tests {
             u.frame.is_some() && (u.position - 2.0).abs() < 0.15
         });
         assert!(!after_seek.playing);
-        assert_ne!(&*after_seek.frame.unwrap().rgba, first_pixels.as_slice());
+        assert!(after_seek.frame.is_some());
+        drop(after_seek);
         media.set_playing(true).unwrap();
         let ended = wait_for(&mut media, |u| u.ended);
         assert!(!ended.playing && ended.position > 2.8);
@@ -393,7 +374,5 @@ mod tests {
         }
         media.open(&clip).unwrap();
         wait_for(&mut media, |u| u.frame.is_some());
-        // Mapped samples remain readable across seeking and replacement of their pipeline.
-        assert_eq!(&*first_frame.rgba, first_pixels.as_slice());
     }
 }

@@ -16,8 +16,13 @@ fn run(command: &mut Command) -> Output {
 
 fn flags(option: &str) -> Vec<String> {
     let pkg_config = env::var_os("PKG_CONFIG").unwrap_or_else(|| "pkg-config".into());
-    let output =
-        run(Command::new(pkg_config).args([option, "gstreamer-app-1.0", "gstreamer-video-1.0"]));
+    let output = run(Command::new(pkg_config).args([
+        option,
+        "gstreamer-app-1.0",
+        "gstreamer-video-1.0",
+        "gstreamer-allocators-1.0",
+        "libdrm",
+    ]));
     String::from_utf8(output.stdout)
         .expect("pkg-config output must be UTF-8")
         .split_whitespace()

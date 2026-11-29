@@ -1,7 +1,10 @@
-/* Native GStreamer handles stay on this side of the ABI. The Rust renderer holds
- * a read-only sample mapping until it has consumed the corresponding pixels. */
+/* Samples retain the V4L2 capture pool buffer until the Vulkan sampling fence
+ * completes. Pixel memory is never mapped or converted on the CPU. */
 #include <gst/app/gstappsink.h>
 #include <gst/video/video.h>
+#include <gst/video/video-info-dma.h>
+#include <gst/allocators/gstdmabuf.h>
+#include <drm_fourcc.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -18,14 +21,22 @@ typedef struct {
 
 typedef struct {
     GstSample *sample;
-    GstVideoFrame video;
+
 } CinemaSample;
 
 typedef struct {
+    int32_t fd;
+    uint32_t stride;
+    uint64_t offset;
+} CinemaPlane;
+
+typedef struct {
     CinemaSample *sample;
-    const uint8_t *pixels;
     uint32_t width, height;
-    int32_t stride;
+    uint32_t fourcc;
+    uint64_t modifier;
+    CinemaPlane planes[2];
+    uint32_t matrix, full_range, chroma_cosited, transfer;
     double display_aspect;
     double position, duration;
     int32_t playing, ended;
@@ -59,6 +70,43 @@ void cinema_media_free(CinemaMedia *m) {
     g_free(m);
 }
 
+/* Reject software video decoders before they can be instantiated. Audio keeps
+ * playbin's original clock/sink selection and is not filtered. */
+static gint select_decoder(GstElement *bin, GstPad *pad, GstCaps *caps,
+                           GstElementFactory *factory, gpointer data) {
+    (void)bin; (void)pad; (void)caps; (void)data;
+    const gchar *klass = gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS);
+    const gchar *name = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory));
+    if (klass && strstr(klass, "Decoder") && strstr(klass, "Video"))
+        return g_str_has_prefix(name, "v4l2") && strstr(klass, "Hardware") ? 0 : 2;
+    return 0;
+}
+
+static void configure_element(GstElement *playbin, GstElement *element, gpointer data) {
+    (void)playbin; (void)data;
+    if (g_signal_lookup("autoplug-select", G_OBJECT_TYPE(element)))
+        g_signal_connect(element, "autoplug-select", G_CALLBACK(select_decoder), NULL);
+    GParamSpec *capture = g_object_class_find_property(G_OBJECT_GET_CLASS(element), "capture-io-mode");
+    if (capture && G_TYPE_IS_ENUM(G_PARAM_SPEC_VALUE_TYPE(capture))) {
+        GEnumClass *values = g_type_class_ref(G_PARAM_SPEC_VALUE_TYPE(capture));
+        GEnumValue *dmabuf = g_enum_get_value_by_nick(values, "dmabuf");
+        if (dmabuf)
+            g_object_set(element, "capture-io-mode", dmabuf->value, NULL);
+        else
+            GST_ELEMENT_ERROR(element, RESOURCE, SETTINGS,
+                ("V4L2 capture-io-mode lacks dmabuf"), (NULL));
+        g_type_class_unref(values);
+    }
+}
+
+static gboolean propose_allocation(GstAppSink *sink, GstQuery *query, gpointer data) {
+    (void)sink; (void)data;
+    /* V4L2 pool buffers carry padded strides/offsets in GstVideoMeta. Declaring
+     * that metadata support is part of the zero-copy ALLOCATION handshake. */
+    gst_query_add_allocation_meta(query, GST_VIDEO_META_API_TYPE, NULL);
+    return TRUE;
+}
+
 CinemaMedia *cinema_media_open(const char *filename, double volume, char *message, size_t size) {
     GError *error = NULL;
     gchar *uri = gst_filename_to_uri(filename, &error);
@@ -77,11 +125,14 @@ CinemaMedia *cinema_media_open(const char *filename, double volume, char *messag
     }
     gst_object_ref_sink(m->playbin);
     gst_object_ref_sink(m->sink);
-    GstCaps *caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "RGBA", NULL);
+    GstCaps *caps = gst_caps_from_string(
+        "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12,interlace-mode=progressive");
+    g_signal_connect(m->playbin, "element-setup", G_CALLBACK(configure_element), NULL);
+    g_signal_connect(m->sink, "propose-allocation", G_CALLBACK(propose_allocation), NULL);
     /* GStreamer's clock schedules displayed video against audio. A stalled HMD
      * never accumulates a backlog of full-resolution decoded frames. */
     g_object_set(m->sink, "caps", caps, "max-buffers", 1u, "drop", TRUE,
-                 "sync", TRUE, "wait-on-eos", FALSE, "enable-last-sample", FALSE, NULL);
+                 "sync", TRUE, "wait-on-eos", FALSE, "enable-last-sample", FALSE, "emit-signals", TRUE, NULL);
     gst_caps_unref(caps);
     g_object_set(m->playbin, "uri", uri, "video-sink", m->sink, "volume", volume, NULL);
     const gchar *audio_name = g_getenv("XR_CINEMA_AUDIO_SINK");
@@ -144,7 +195,6 @@ void cinema_media_set_volume(CinemaMedia *m, double volume) {
 }
 
 void cinema_sample_free(CinemaSample *frame) {
-    gst_video_frame_unmap(&frame->video);
     gst_sample_unref(frame->sample);
     g_free(frame);
 }
@@ -154,7 +204,9 @@ static void fail_media(CinemaMedia *m, CinemaUpdate *out, const char *reason) {
     out->error = m->error;
     m->playing = FALSE;
     m->failed = TRUE;
-    gst_element_set_state(m->playbin, GST_STATE_NULL);
+    /* The application still owns its preceding frame. Pause here; the Rust
+     * owner releases that sample before tearing down the capture pool. */
+    gst_element_set_state(m->playbin, GST_STATE_PAUSED);
 }
 
 static void handle_bus(CinemaMedia *m, CinemaUpdate *out) {
@@ -221,27 +273,91 @@ static void pull_frame(CinemaMedia *m, CinemaUpdate *out) {
         : gst_app_sink_try_pull_sample(m->sink, 0);
     if (!sample)
         return;
-    GstVideoInfo info;
-    CinemaSample *frame = g_new0(CinemaSample, 1);
+    GstVideoInfoDmaDrm drm;
+    gst_video_info_dma_drm_init(&drm);
     GstCaps *caps = gst_sample_get_caps(sample);
     GstBuffer *buffer = gst_sample_get_buffer(sample);
-    if (!caps || !buffer || !gst_video_info_from_caps(&info, caps) ||
-        GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_RGBA ||
-        !gst_video_frame_map(&frame->video, &info, buffer, GST_MAP_READ)) {
-        g_free(frame);
+    GstVideoMeta *meta = buffer ? gst_buffer_get_video_meta(buffer) : NULL;
+    if (!caps || !buffer || !meta || !gst_video_is_dma_drm_caps(caps) ||
+        !gst_video_info_dma_drm_from_caps(&drm, caps) || drm.drm_fourcc != DRM_FORMAT_NV12 ||
+        meta->n_planes != 2 || meta->width != (guint)drm.vinfo.width ||
+        meta->height != (guint)drm.vinfo.height || drm.vinfo.width <= 0 || drm.vinfo.height <= 0) {
         gst_sample_unref(sample);
-        fail_media(m, out, "Unable to map decoded RGBA frame");
+        fail_media(m, out, "V4L2 output must be NV12 DMA_DRM with two-plane GstVideoMeta");
         return;
     }
+    const GstVideoColorimetry *color = &drm.vinfo.colorimetry;
+    if (color->primaries != GST_VIDEO_COLOR_PRIMARIES_BT709) {
+        gst_sample_unref(sample);
+        fail_media(m, out, "NV12 source primaries need a supported BT709 color space");
+        return;
+    }
+    switch (color->matrix) {
+    case GST_VIDEO_COLOR_MATRIX_BT601: out->matrix = 0; break;
+    case GST_VIDEO_COLOR_MATRIX_BT709: out->matrix = 1; break;
+    case GST_VIDEO_COLOR_MATRIX_BT2020: out->matrix = 2; break;
+    default:
+        gst_sample_unref(sample);
+        fail_media(m, out, "NV12 output has no supported YCbCr color matrix");
+        return;
+    }
+    switch (color->transfer) {
+    case GST_VIDEO_TRANSFER_BT709:
+    case GST_VIDEO_TRANSFER_BT601:
+    case GST_VIDEO_TRANSFER_BT2020_10:
+    case GST_VIDEO_TRANSFER_BT2020_12: out->transfer = 1; break;
+    case GST_VIDEO_TRANSFER_SRGB: out->transfer = 2; break;
+    default:
+        gst_sample_unref(sample);
+        fail_media(m, out, "NV12 transfer function requires an explicit supported SDR mapping");
+        return;
+    }
+    if (color->range != GST_VIDEO_COLOR_RANGE_0_255 && color->range != GST_VIDEO_COLOR_RANGE_16_235) {
+        gst_sample_unref(sample);
+        fail_media(m, out, "NV12 output has no declared color range");
+        return;
+    }
+    if (drm.vinfo.chroma_site != GST_VIDEO_CHROMA_SITE_MPEG2 &&
+        drm.vinfo.chroma_site != GST_VIDEO_CHROMA_SITE_JPEG) {
+        gst_sample_unref(sample);
+        fail_media(m, out, "NV12 output requires MPEG2 or JPEG chroma siting");
+        return;
+    }
+    out->full_range = color->range == GST_VIDEO_COLOR_RANGE_0_255;
+    out->chroma_cosited = drm.vinfo.chroma_site == GST_VIDEO_CHROMA_SITE_MPEG2;
+    for (guint p = 0; p < 2; ++p) {
+        guint index, count;
+        gsize skip, memory_offset, maximum;
+        guint rows = p == 0 ? meta->height : (meta->height + 1) / 2;
+        guint row_bytes = p == 0 ? meta->width : ((meta->width + 1) / 2) * 2;
+        gsize span = meta->stride[p] > 0 ? (gsize)(rows - 1) * meta->stride[p] + row_bytes : 0;
+        if (meta->stride[p] < (gint)row_bytes ||
+            !gst_buffer_find_memory(buffer, meta->offset[p], span, &index, &count, &skip) || count != 1) {
+            gst_sample_unref(sample);
+            fail_media(m, out, "NV12 plane has no DMA-BUF memory or a non-positive stride");
+            return;
+        }
+        GstMemory *memory = gst_buffer_peek_memory(buffer, index);
+        if (!gst_is_dmabuf_memory(memory)) {
+            gst_sample_unref(sample);
+            fail_media(m, out, "V4L2 returned CPU memory instead of DMA-BUF");
+            return;
+        }
+        gst_memory_get_sizes(memory, &memory_offset, &maximum);
+        out->planes[p].fd = gst_dmabuf_memory_get_fd(memory);
+        out->planes[p].offset = memory_offset + skip;
+        out->planes[p].stride = meta->stride[p];
+    }
+    CinemaSample *frame = g_new0(CinemaSample, 1);
     frame->sample = sample;
     out->sample = frame;
-    out->pixels = GST_VIDEO_FRAME_PLANE_DATA(&frame->video, 0);
-    out->width = GST_VIDEO_FRAME_WIDTH(&frame->video);
-    out->height = GST_VIDEO_FRAME_HEIGHT(&frame->video);
-    out->stride = GST_VIDEO_FRAME_PLANE_STRIDE(&frame->video, 0);
+    out->width = drm.vinfo.width;
+    out->height = drm.vinfo.height;
+    out->fourcc = drm.drm_fourcc;
+    out->modifier = drm.drm_modifier;
     out->display_aspect = (double)out->width / out->height;
-    if (info.par_n > 0 && info.par_d > 0)
-        out->display_aspect *= (double)info.par_n / info.par_d;
+    if (drm.vinfo.par_n > 0 && drm.vinfo.par_d > 0)
+        out->display_aspect *= (double)drm.vinfo.par_n / drm.vinfo.par_d;
 }
 
 static void describe_decoder(CinemaMedia *m) {

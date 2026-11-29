@@ -77,7 +77,7 @@ clip, pid = sys.argv[1], int(sys.argv[2])
 
 def command(op, **args):
     identifier = next(ids)
-    data = {"version": 1, "id": identifier, "command": {"op": op, **args}}
+    data = {"protocol": "xr-app-control.v1", "id": identifier, "command": {"op": op, **args}}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(7)
         client.connect(str(sockpath))

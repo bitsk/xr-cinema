@@ -5,6 +5,8 @@ use std::{io::Cursor, mem::size_of, ptr, slice};
 
 mod hand_pipeline;
 mod hands;
+mod video;
+use video::{FormatKey, ImportedVideo, VideoFormat};
 
 #[derive(Clone, Copy)]
 pub struct Pixels<'a> {
@@ -288,6 +290,13 @@ impl Drop for Texture {
 }
 
 pub struct Renderer {
+    instance: Instance,
+    physical: vk::PhysicalDevice,
+    family: u32,
+    video_format: Option<VideoFormat>,
+    video: Option<ImportedVideo>,
+    #[cfg(test)]
+    test_upload: Option<(u32, u32, Vec<u8>)>,
     device: Device,
     memory: vk::PhysicalDeviceMemoryProperties,
     texture_limit: u32,
@@ -331,6 +340,13 @@ impl Renderer {
     ) -> Result<Self> {
         ensure!(!images.is_empty(), "OpenXR returned an empty swapchain");
         let mut r = Self {
+            instance: instance.clone(),
+            physical,
+            family,
+            video_format: None,
+            video: None,
+            #[cfg(test)]
+            test_upload: None,
             device: device.clone(),
             memory: unsafe { instance.get_physical_device_memory_properties(physical) },
             texture_limit: unsafe { instance.get_physical_device_properties(physical) }
@@ -392,26 +408,37 @@ impl Renderer {
     }
 
     fn create_descriptors(&mut self) -> Result<()> {
-        let bindings = [0, 1].map(|i| {
+        let mut bindings = [0, 1].map(|i| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(i)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT)
         });
+        let immutable = self.video_format.as_ref().map(|format| [format.sampler]);
+        if let Some(samplers) = &immutable {
+            bindings[0] = bindings[0].immutable_samplers(samplers);
+        }
         let pool_size = vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(2);
+            .descriptor_count(
+                1 + self
+                    .video_format
+                    .as_ref()
+                    .map_or(1, |format| format.descriptors),
+            );
         unsafe {
-            self.sampler = self.device.create_sampler(
-                &vk::SamplerCreateInfo::default()
-                    .min_filter(vk::Filter::LINEAR)
-                    .mag_filter(vk::Filter::LINEAR)
-                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
-                None,
-            )?;
+            if self.sampler == vk::Sampler::null() {
+                self.sampler = self.device.create_sampler(
+                    &vk::SamplerCreateInfo::default()
+                        .min_filter(vk::Filter::LINEAR)
+                        .mag_filter(vk::Filter::LINEAR)
+                        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                    None,
+                )?;
+            }
             self.set_layout = self.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
@@ -533,7 +560,11 @@ impl Renderer {
         } else {
             (
                 include_bytes!(concat!(env!("OUT_DIR"), "/cinema.vert.spv")),
-                include_bytes!(concat!(env!("OUT_DIR"), "/cinema.frag.spv")),
+                if self.video.is_some() || cfg!(test) {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/cinema-video.frag.spv"))
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/cinema.frag.spv"))
+                },
             )
         };
         let vertex = read_spv(&mut Cursor::new(vs_code))?;
@@ -634,15 +665,11 @@ impl Renderer {
     }
 
     fn update_texture(&mut self, binding: usize, input: Option<Pixels<'_>>) -> Result<()> {
-        // Bind valid black images even before the first frame or panel arrives.
+        // HUD pixels are supplied by the actual asynchronous panel rasterizer.
         let pixels = match input {
             Some(pixels) => pixels,
             None if self.textures[binding].is_some() => return Ok(()),
-            None => Pixels {
-                width: 1,
-                height: 1,
-                rgba: &[0, 0, 0, 0],
-            },
+            None => return Err(anyhow!("HUD texture absent before first render")),
         };
         ensure!(
             (1..=self.texture_limit).contains(&pixels.width)
@@ -655,7 +682,7 @@ impl Renderer {
         if self.textures[binding].as_ref().map(|t| t.size) != Some(size) {
             // Match the transfer function of the target. sRGB textures linearize in the
             // sampler and sRGB attachments encode on store, including during HUD blending.
-            let format = if self.srgb_target {
+            let format = if self.srgb_target && binding != 0 {
                 vk::Format::R8G8B8A8_SRGB
             } else {
                 vk::Format::R8G8B8A8_UNORM
@@ -689,12 +716,134 @@ impl Renderer {
             .upload(self.cmd, pixels.rgba)
     }
 
+    /// Complete sampling before App can replace a GstSample, seek or close its
+    /// V4L2 capture pool. This waits one submission fence, never an idle queue.
+    pub fn complete(&self) -> Result<()> {
+        unsafe { self.device.wait_for_fences(&[self.fence], true, u64::MAX) }
+            .context("wait before returning V4L2 capture buffer")
+    }
+
+    fn write_video_descriptor(&self) {
+        if let Some(video) = &self.video {
+            let descriptor = [vk::DescriptorImageInfo::default()
+                .image_view(video.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            unsafe {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(self.set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&descriptor)],
+                    &[],
+                );
+            }
+        }
+    }
+
+    fn clear_descriptors(&mut self) {
+        unsafe {
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device.destroy_descriptor_pool(self.set_pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.set_layout, None);
+        }
+        self.pipeline = vk::Pipeline::null();
+        self.layout = vk::PipelineLayout::null();
+        self.set_pool = vk::DescriptorPool::null();
+        self.set_layout = vk::DescriptorSetLayout::null();
+    }
+
+    pub fn render_nv12(
+        &mut self,
+        image: [usize; 2],
+        eyes: [Eye; 2],
+        settings: Settings,
+        update: Option<Option<&crate::media::VideoFrame>>,
+        panel: Option<Pixels<'_>>,
+    ) -> Result<()> {
+        if let Some(frame) = update {
+            let key = frame.map(FormatKey::from);
+            let changed = key != self.video_format.as_ref().map(|format| format.key);
+            if changed {
+                self.clear_descriptors();
+                self.video = None;
+                self.video_format = None;
+                if let Some(frame) = frame {
+                    eprintln!(
+                        "XR_CINEMA_DMABUF fourcc={:#x} modifier={:#018x} {}x{} CPU_pixel_bytes=0",
+                        frame.fourcc, frame.modifier, frame.width, frame.height
+                    );
+                    self.video_format = Some(VideoFormat::new(
+                        &self.instance,
+                        &self.device,
+                        self.physical,
+                        self.family,
+                        frame,
+                    )?);
+                }
+            }
+            self.video = match (frame, &self.video_format) {
+                (Some(frame), Some(format)) => Some(ImportedVideo::new(
+                    &self.instance,
+                    &self.device,
+                    &self.memory,
+                    format,
+                    frame,
+                )?),
+                (None, None) => None,
+                _ => unreachable!("video format is constructed from the same update"),
+            };
+            if changed {
+                self.create_descriptors()?;
+                self.pipeline = self.create_pipeline(false)?;
+                // Restore the existing HUD descriptor after changing immutable samplers.
+                if let Some(hud) = &self.textures[1] {
+                    let descriptor = [vk::DescriptorImageInfo::default()
+                        .sampler(self.sampler)
+                        .image_view(hud.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                    unsafe {
+                        self.device.update_descriptor_sets(
+                            &[vk::WriteDescriptorSet::default()
+                                .dst_set(self.set)
+                                .dst_binding(1)
+                                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                                .image_info(&descriptor)],
+                            &[],
+                        );
+                    }
+                }
+            }
+            self.write_video_descriptor();
+        }
+        self.render_contents(image, eyes, settings, panel)
+    }
+
+    #[cfg(test)]
     pub fn render(
         &mut self,
         image: [usize; 2],
         eyes: [Eye; 2],
         settings: Settings,
         video: Option<Pixels<'_>>,
+        panel: Option<Pixels<'_>>,
+    ) -> Result<()> {
+        self.complete()?;
+        // Existing image-comparison tests supply RGBA fixtures, outside the
+        // production NV12 path. Keep their original pixel thresholds intact.
+        if let Some(pixels) = video {
+            self.test_upload = Some((pixels.width, pixels.height, pixels.rgba.to_vec()));
+        }
+        self.render_contents(image, eyes, settings, panel)
+    }
+
+    fn render_contents(
+        &mut self,
+        image: [usize; 2],
+        eyes: [Eye; 2],
+        settings: Settings,
         panel: Option<Pixels<'_>>,
     ) -> Result<()> {
         ensure!(
@@ -706,7 +855,6 @@ impl Renderer {
         unsafe {
             // enable2 allows outstanding work on the session's graphics queue
             // at xrReleaseSwapchainImage. Wait here, only when reusing resources.
-            self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
             self.device
                 .reset_command_pool(self.pool, Default::default())?;
             self.device.begin_command_buffer(
@@ -715,8 +863,29 @@ impl Renderer {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
         }
-        self.update_texture(0, video)?;
+        #[cfg(test)]
+        if let Some((width, height, rgba)) = self.test_upload.take() {
+            self.update_texture(
+                0,
+                Some(Pixels {
+                    width,
+                    height,
+                    rgba: &rgba,
+                }),
+            )?;
+        }
+        #[cfg(test)]
+        let panel = panel.or_else(|| {
+            self.textures[1].is_none().then_some(Pixels {
+                width: 1,
+                height: 1,
+                rgba: &[0, 0, 0, 0],
+            })
+        });
         self.update_texture(1, panel)?;
+        if let Some(video) = &self.video {
+            video.acquire(self.cmd, self.family);
+        }
         let mut panel_geometry = PANEL;
         if !settings.panel_visible {
             panel_geometry[0] = 0.0;
@@ -736,7 +905,9 @@ impl Renderer {
                 display: [
                     settings.aspect.clamp(0.01, 100.0),
                     0.0,
-                    0.0,
+                    self.video
+                        .as_ref()
+                        .map_or(2.0, |video| video.transfer as f32),
                     u8::from(self.srgb_target) as f32,
                 ],
                 panel: panel_geometry,
@@ -788,6 +959,9 @@ impl Renderer {
                 self.device.cmd_end_render_pass(self.cmd);
             }
         }
+        if let Some(video) = &self.video {
+            video.release(self.cmd, self.family);
+        }
         unsafe {
             self.device.end_command_buffer(self.cmd)?;
             self.device.reset_fences(&[self.fence])?;
@@ -804,7 +978,12 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.queue_wait_idle(self.queue);
+            if let Err(error) = self.device.queue_wait_idle(self.queue) {
+                eprintln!("waiting for cinema graphics queue during shutdown: {error:?}");
+            }
+            self.clear_descriptors();
+            self.video = None;
+            self.video_format = None;
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_descriptor_pool(self.set_pool, None);

@@ -1,5 +1,28 @@
 # 空间影院
 
+Lumen L2 candidate: video requires a V4L2 hardware decoder exporting linear
+NV12 `DMA_DRM` buffers, GStreamer >= 1.24, and Vulkan 1.1 with DMA-BUF,
+DRM format modifiers, foreign queue ownership and sampler YCbCr conversion.
+The appsink allocation handshake accepts `GstVideoMeta`; decoded pixels are never
+mapped, converted to RGBA or uploaded through a CPU staging buffer. The shader
+samples the imported NV12 image with its declared range, matrix and chroma siting.
+Unsupported export/import, color primaries or transfer functions return an error.
+Current color output accepts BT709 SDR primaries; other primaries require an
+explicit color transform before they can be enabled. Video-derived CPU thumbnails
+have been removed. Audio clock scheduling, playback control and the private socket
+remain in their existing owners.
+
+The renderer waits for the preceding sampling fence before media polling, seek,
+replacement or exit can return capture buffers to V4L2. The decoder sample owns
+the original DMA-BUF descriptors; Vulkan owns only its imported duplicate. The
+verified exporter uses one allocation shared by two NV12 planes; distinct plane
+allocations fail explicitly instead of being repacked.
+
+`xr-app-control.v1` request/reply types and bounded JSON framing are consumed from
+the exact `xr-app-sdk` source commit in Cargo.lock; this application has no second
+wire definition. Command meanings and socket permissions are unchanged.
+
+
 openKylin XR 的原生空间视频播放器。Rust 驱动 OpenXR 帧循环、手柄输入和 Vulkan 渲染，GStreamer 负责本地影片解码与音视频同步。影院带有阶梯座椅、壁灯和银幕，也可切换到暗场。银幕下沿的控制栏采用深墨蓝玻璃、桌面焦点蓝和 Noto Sans CJK SC 字体，片库与画面设置从栏上展开。
 
 ![空间影院的 Vulkan 单眼渲染，右手柄射线指向播放键](docs/controllers-preview.png)
@@ -68,10 +91,10 @@ xr-cinema ctl '{"op":"status"}'
 
 程序可直接连接 Unix stream socket `$XDG_RUNTIME_DIR/xr-cinema/control.sock`。在 HyperSpace 私有会话中，若设有 `XR_OPENXR_RUNTIME_DIR`，以该目录为准。未设置运行目录时，使用系统临时目录下的 `xr-cinema-<uid>/control.sock`。socket 位于当前用户所有的私有目录中，权限为 `0600`。
 
-每次连接发送一行 UTF-8 JSON，末尾加换行，读取一行回复后关闭。单条请求上限 16 KiB。`id` 使用数字、短字符串或 null。回复回显 `version` 和 `id`，成功时返回 `ok:true` 和完整 `state`，失败时返回 `ok:false` 和 `error`。
+每次连接发送一行 UTF-8 JSON，末尾加换行，读取一行回复后关闭。单条请求上限 16 KiB。`id` 使用数字、短字符串或 null。协议标识为 `xr-app-control.v1`；回复回显 `protocol` 和 `id`，成功时返回 `ok:true` 和完整 `state`，失败时返回 `ok:false` 和 `error`。
 
 ```json
-{"version":1,"id":"voice-42","command":{"op":"set_projection","projection":"equirect180"}}
+{"protocol":"xr-app-control.v1","id":"voice-42","command":{"op":"set_projection","projection":"equirect180"}}
 ```
 
 | `op` | 额外字段与行为 |

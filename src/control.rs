@@ -1,10 +1,9 @@
 use crate::command::{Command, Status};
 use anyhow::{bail, ensure, Context, Result};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Write},
+    io,
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
@@ -18,8 +17,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use xr_app_sdk::control::{read_reply, read_request, write_message, Protocol, Reply, Request};
 
-const LIMIT: usize = 16 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn default_socket() -> PathBuf {
@@ -31,29 +30,10 @@ pub fn default_socket() -> PathBuf {
     dir.join("control.sock")
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    version: u32,
-    id: Value,
-    command: Command,
-}
-
 pub struct Pending {
     pub command: Command,
     pub expires: Instant,
     pub reply: mpsc::Sender<Result<Value, String>>,
-}
-
-fn read_line(stream: &UnixStream) -> Result<Vec<u8>> {
-    let mut line = Vec::new();
-    BufReader::new(stream.take((LIMIT + 1) as u64)).read_until(b'\n', &mut line)?;
-    ensure!(line.len() <= LIMIT, "message exceeds 16 KiB");
-    ensure!(
-        line.last() == Some(&b'\n'),
-        "expected newline-terminated JSON"
-    );
-    Ok(line)
 }
 
 fn serve(
@@ -65,17 +45,8 @@ fn serve(
     stream.set_write_timeout(Some(TIMEOUT))?;
     let mut id = Value::Null;
     let result: Result<Value> = (|| {
-        let value: Value = serde_json::from_slice(&read_line(stream)?)?;
-        if let Some(v) = value.get("id") {
-            ensure!(
-                v.is_null() || v.is_number() || v.as_str().is_some_and(|s| s.len() <= 128),
-                "invalid id"
-            );
-            id = v.clone();
-        }
-        let request: Request = serde_json::from_value(value)?;
-        ensure!(request.version == 1, "unsupported protocol version");
-        debug_assert_eq!(id, request.id);
+        let request: Request<Command> = read_request(&mut *stream)?;
+        id = request.id;
         {
             let state = latest
                 .read()
@@ -99,12 +70,22 @@ fn serve(
         result.recv_timeout(TIMEOUT)?.map_err(anyhow::Error::msg)
     })();
     let response = match result {
-        Ok(state) => json!({"version":1, "id":id, "ok":true, "state":state}),
-        Err(err) => json!({"version":1, "id":id, "ok":false, "error":err.to_string()}),
+        Ok(state) => Reply {
+            protocol: Protocol::V1,
+            id,
+            ok: true,
+            state: Some(state),
+            error: None,
+        },
+        Err(err) => Reply {
+            protocol: Protocol::V1,
+            id,
+            ok: false,
+            state: None,
+            error: Some(err.to_string()),
+        },
     };
-    serde_json::to_writer(&mut *stream, &response)?;
-    stream.write_all(b"\n")?;
-    Ok(())
+    write_message(stream, &response)
 }
 
 pub struct Server {
@@ -166,7 +147,9 @@ impl Server {
                 let queue = queue.clone();
                 let snapshot = snapshot.clone();
                 thread::spawn(move || {
-                    let _ = serve(&mut stream, &queue, &snapshot);
+                    if let Err(error) = serve(&mut stream, &queue, &snapshot) {
+                        eprintln!("xr-app-control.v1 connection: {error:#}");
+                    }
                     clients.fetch_sub(1, Ordering::Relaxed);
                 });
             }
@@ -206,15 +189,21 @@ pub fn send(path: &Path, command: Command) -> Result<Value> {
         UnixStream::connect(path).with_context(|| format!("connecting to {}", path.display()))?;
     stream.set_read_timeout(Some(TIMEOUT + Duration::from_secs(1)))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    serde_json::to_writer(&mut stream, &json!({"version":1,"id":1,"command":command}))?;
-    stream.write_all(b"\n")?;
-    let response: Value = serde_json::from_slice(&read_line(&stream)?)?;
+    write_message(
+        &mut stream,
+        &Request {
+            protocol: Protocol::V1,
+            id: Value::from(1),
+            command,
+        },
+    )?;
+    let response: Reply<Value> = read_reply(&mut stream)?;
     ensure!(
-        response["ok"] == true,
-        "{}",
-        response["error"]
-            .as_str()
-            .unwrap_or("invalid server response")
+        response.id == Value::from(1),
+        "xr-app-control.v1 reply id does not match request"
     );
-    Ok(response)
+    if let Some(error) = response.error {
+        bail!("{error}");
+    }
+    serde_json::to_value(response).context("encoding xr-app-control.v1 reply")
 }

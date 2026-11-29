@@ -31,7 +31,7 @@ const CONTROL_IDLE: Duration = Duration::from_secs(4);
 const FADE_OUT: Duration = Duration::from_millis(240);
 
 pub struct App {
-    // Mapped samples must be released before the decoder pipeline is dropped.
+    // Capture samples must be released before the decoder pipeline is dropped.
     video: Option<VideoFrame>,
     media: Media,
     server: Server,
@@ -42,7 +42,6 @@ pub struct App {
     tab: Tab,
     notice: Option<String>,
     artwork: Option<Arc<Artwork>>,
-    artwork_at: Option<f64>,
     new_video: bool,
     aspect: f32,
     panel: Option<Panel>,
@@ -99,7 +98,6 @@ impl App {
             notice: None,
             video: None,
             artwork: None,
-            artwork_at: None,
             new_video: false,
             aspect: 16. / 9.,
             panel: None,
@@ -159,7 +157,6 @@ impl App {
         self.status.decoder = None;
         self.video = None;
         self.artwork = None;
-        self.artwork_at = None;
         self.new_video = true;
         self.aspect = 16. / 9.;
         self.tab = Tab::Player;
@@ -440,22 +437,15 @@ impl App {
         self.status.duration = update.duration;
         self.status.decoder = update.decoder;
         if let Some(error) = update.error {
-            self.status.error = Some(error);
+            self.video = None;
+            self.new_video = true;
+            self.media.close();
+            return Err(anyhow::anyhow!("V4L2 NV12 DMA-BUF decode: {error}"));
         }
         if let Some(frame) = update.frame {
             self.status.video_size = Some([frame.width, frame.height]);
             self.status.decoded_frames += 1;
             self.aspect = frame.display_aspect;
-            if !self.headless
-                && self.status.panel_visible
-                && self
-                    .artwork_at
-                    .is_none_or(|t| (t - update.position).abs() >= 3.)
-            {
-                self.artwork = Some(Arc::new(thumbnail(&frame, &self.status)));
-                self.artwork_at = Some(update.position);
-                self.invalidate();
-            }
             self.video = Some(frame);
             self.new_video = true;
         }
@@ -628,21 +618,12 @@ impl App {
             aspect: self.status.eye_aspect(self.aspect),
         }
     }
-    pub fn textures(&mut self) -> (Option<Pixels<'_>>, Option<Pixels<'_>>) {
-        let video = mem::take(&mut self.new_video).then(|| {
-            self.video.as_ref().map_or(
-                Pixels {
-                    width: 1,
-                    height: 1,
-                    rgba: &[0, 0, 0, 255],
-                },
-                |f| Pixels {
-                    width: f.width,
-                    height: f.height,
-                    rgba: &f.rgba,
-                },
-            )
-        });
+    pub fn has_panel(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    pub fn textures(&mut self) -> (Option<Option<&VideoFrame>>, Option<Pixels<'_>>) {
+        let video = mem::take(&mut self.new_video).then_some(self.video.as_ref());
         let panel = if mem::take(&mut self.new_panel) {
             self.panel.as_ref().map(|p| Pixels {
                 width: panel::W,
@@ -654,42 +635,6 @@ impl App {
         };
         (video, panel)
     }
-}
-
-// Sample a small, correctly proportioned crop of a single eye from the current
-// frame. The card can follow the film without a second decoder or a GPU readback.
-fn thumbnail(frame: &VideoFrame, state: &Status) -> Artwork {
-    use crate::command::Stereo;
-    let (w, h) = (frame.width, frame.height);
-    let ew = if state.stereo == Stereo::Sbs {
-        (w / 2).max(1)
-    } else {
-        w
-    };
-    let eh = if state.stereo == Stereo::TopBottom {
-        (h / 2).max(1)
-    } else {
-        h
-    };
-    let left = if state.swap_eyes { w - ew } else { 0 };
-    let top = if state.swap_eyes { h - eh } else { 0 };
-    let fit = state.eye_aspect(frame.display_aspect) / (panel::ART_W as f32 / panel::ART_H as f32);
-    let span_x = ew as f32 / fit.max(1.);
-    let span_y = eh as f32 * fit.min(1.);
-    let mut rgba = Vec::with_capacity((panel::ART_W * panel::ART_H * 4) as usize);
-    for y in 0..panel::ART_H {
-        let sy =
-            ((eh as f32 - span_y) * 0.5 + (y as f32 + 0.5) * span_y / panel::ART_H as f32) as u32;
-        for x in 0..panel::ART_W {
-            let sx = ((ew as f32 - span_x) * 0.5 + (x as f32 + 0.5) * span_x / panel::ART_W as f32)
-                as u32;
-            let offset = (((top + sy.min(eh - 1)) as usize * w as usize)
-                + (left + sx.min(ew - 1)) as usize)
-                * 4;
-            rgba.extend_from_slice(&frame.rgba[offset..offset + 4]);
-        }
-    }
-    Artwork { rgba }
 }
 
 #[cfg(test)]
