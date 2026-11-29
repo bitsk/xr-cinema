@@ -477,7 +477,7 @@ impl App {
                 eprintln!("xr-app-control.v1 command completed after client disconnected: {error}");
             }
         }
-        if self.headless || !self.status.panel_visible {
+        if self.headless {
             return Ok(());
         }
         while let Ok((epoch, panel)) = self.painted.try_recv() {
@@ -491,6 +491,11 @@ impl App {
                 self.new_panel = true;
                 self.clickable = true;
             }
+        }
+        // The first real HUD texture is required by the descriptor set even
+        // when an early command hides the panel before its raster job returns.
+        if !self.status.panel_visible && self.panel.is_some() {
+            return Ok(());
         }
         if !self.painting && self.requested != Some(self.generation) {
             let mut status = self.status.clone();
