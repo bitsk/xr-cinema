@@ -177,10 +177,16 @@ impl Drop for Server {
         self.stopping.store(true, Ordering::Release);
         if UnixStream::connect(&self.path).is_ok() {
             if let Some(worker) = self.listener.take() {
-                let _ = worker.join();
+                if worker.join().is_err() {
+                    eprintln!("xr-app-control.v1 listener panicked during shutdown");
+                }
             }
         }
-        let _ = fs::remove_file(&self.path);
+        match fs::remove_file(&self.path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => eprintln!("removing xr-app-control.v1 socket during shutdown: {error}"),
+        }
     }
 }
 
