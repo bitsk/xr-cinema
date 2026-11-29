@@ -11,7 +11,7 @@ layout(push_constant) uniform View {
     vec4 origin;      // eye position in cinema space, HUD opacity
     vec4 tangentFov;  // left, right, up, down
     ivec4 mode;       // projection, layout, source eye, cinema enabled
-    vec4 display;     // per-eye aspect, reserved, reserved, sRGB target
+    vec4 display;     // per-eye aspect, GStreamer primaries, transfer, sRGB target
     vec4 panel;       // width, height, center y, center z (zero width hides)
 } pc;
 
@@ -24,6 +24,14 @@ vec3 sceneColor(vec3 srgb) {
 }
 
 // UVs use a top-left origin in the decoded frame, HUD and controller hit test.
+// Derived from GStreamer 1.28.2 video-color.c GstVideoColorPrimariesInfo:
+// inv(BT709 RGB->XYZ) * (SMPTE170M RGB->XYZ), common D65 (0.31271,0.32902).
+// Column-major coefficients operate on linear RGB, after inverse transfer.
+const mat3 SMPTE170M_TO_BT709 = mat3(
+    0.939541965562, 0.017771683306, -0.001621855377,
+    0.050183063489, 0.965796472032, -0.004370587072,
+    0.010274970949, 0.016431844661, 1.005992442449);
+
 vec3 sampleVideo(vec2 uv) {
 #ifdef NV12_VIDEO
     vec2 scale = vec2(1.0);
@@ -32,12 +40,18 @@ vec3 sampleVideo(vec2 uv) {
     vec2 margin = 0.5 / vec2(textureSize(video, 0));
     vec2 start = (1.0 - scale) * float(pc.mode.z);
     vec3 color = texture(video, start + clamp(uv * scale, margin, max(margin, scale - margin))).rgb;
-    if (pc.display.w < 0.5) return color;
+    vec3 linear;
     if (pc.display.z < 1.5)
-        return mix(color / 4.5, pow((color + 0.099) / 1.099, vec3(1.0 / 0.45)),
-                   greaterThanEqual(color, vec3(0.081)));
-    return mix(color / 12.92, pow((color + 0.055) / 1.055, vec3(2.4)),
-               greaterThan(color, vec3(0.04045)));
+        linear = mix(color / 4.5, pow((color + 0.099) / 1.099, vec3(1.0 / 0.45)),
+                     greaterThanEqual(color, vec3(0.081)));
+    else
+        linear = mix(color / 12.92, pow((color + 0.055) / 1.055, vec3(2.4)),
+                     greaterThan(color, vec3(0.04045)));
+    if (pc.display.y == 4.0) linear = SMPTE170M_TO_BT709 * linear;
+    if (pc.display.w >= 0.5) return linear;
+    // A UNORM runtime target has no fixed-function sRGB encode on store.
+    return mix(linear * 12.92, 1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055,
+               greaterThan(linear, vec3(0.0031308)));
 #else
     return sceneColor(vec3(0.011, 0.017, 0.028));
 #endif

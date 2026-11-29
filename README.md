@@ -7,8 +7,10 @@ The appsink allocation handshake accepts `GstVideoMeta`; decoded pixels are neve
 mapped, converted to RGBA or uploaded through a CPU staging buffer. The shader
 samples the imported NV12 image with its declared range, matrix and chroma siting.
 Unsupported export/import, color primaries or transfer functions return an error.
-Current color output accepts BT709 SDR primaries; other primaries require an
-explicit color transform before they can be enabled. Video-derived CPU thumbnails
+Color output accepts BT709 and SMPTE170M SDR primaries. SMPTE170M is transformed
+to BT709 by a GPU matrix after inverse transfer; its coefficients come from
+GStreamer's published xy coordinates. Unknown primaries and unsupported HDR
+transfers fail with their actual metadata rather than being guessed. Video-derived CPU thumbnails
 have been removed. Audio clock scheduling, playback control and the private socket
 remain in their existing owners.
 

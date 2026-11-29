@@ -181,6 +181,7 @@ pub(super) struct ImportedVideo {
     memory: vk::DeviceMemory,
     pub view: vk::ImageView,
     pub transfer: u32,
+    pub primaries: u32,
 }
 
 impl ImportedVideo {
@@ -202,6 +203,7 @@ impl ImportedVideo {
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
             transfer: frame.transfer,
+            primaries: frame.primaries,
         };
         let planes = frame.planes.map(|plane| {
             vk::SubresourceLayout::default()
@@ -363,5 +365,95 @@ impl Drop for ImportedVideo {
             self.device.destroy_image(self.image, None);
             self.device.free_memory(self.memory, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[repr(C)]
+    struct PrimariesInfo {
+        primaries: i32,
+        white: [f64; 2],
+        red: [f64; 2],
+        green: [f64; 2],
+        blue: [f64; 2],
+    }
+    unsafe extern "C" {
+        fn gst_video_color_primaries_get_info(primaries: i32) -> *const PrimariesInfo;
+    }
+
+    fn solve(mut matrix: [[f64; 3]; 3], mut value: [f64; 3]) -> [f64; 3] {
+        for col in 0..3 {
+            let pivot = (col..3)
+                .max_by(|&a, &b| matrix[a][col].abs().total_cmp(&matrix[b][col].abs()))
+                .unwrap();
+            matrix.swap(col, pivot);
+            value.swap(col, pivot);
+            let divisor = matrix[col][col];
+            for x in col..3 {
+                matrix[col][x] /= divisor;
+            }
+            value[col] /= divisor;
+            for row in 0..3 {
+                if row == col {
+                    continue;
+                }
+                let scale = matrix[row][col];
+                for x in col..3 {
+                    matrix[row][x] -= scale * matrix[col][x];
+                }
+                value[row] -= scale * value[col];
+            }
+        }
+        value
+    }
+
+    fn rgb_to_xyz(info: &PrimariesInfo) -> [[f64; 3]; 3] {
+        let columns =
+            [info.red, info.green, info.blue].map(|[x, y]| [x / y, 1.0, (1.0 - x - y) / y]);
+        let raw = std::array::from_fn(|row| std::array::from_fn(|col| columns[col][row]));
+        let [x, y] = info.white;
+        let scale = solve(raw, [x / y, 1.0, (1.0 - x - y) / y]);
+        std::array::from_fn(|row| std::array::from_fn(|col| raw[row][col] * scale[col]))
+    }
+
+    #[test]
+    fn shader_smpte170m_to_bt709_preserves_xyz_and_neutral_axis() {
+        // Read the real linked GStreamer primaries table, then independently
+        // derive the shader's matrix. No duplicated xy table or RGB fixture.
+        let source = unsafe { &*gst_video_color_primaries_get_info(4) };
+        let target = unsafe { &*gst_video_color_primaries_get_info(1) };
+        assert_eq!(source.white, target.white);
+        let source = rgb_to_xyz(source);
+        let target = rgb_to_xyz(target);
+        let shader = include_str!("../../shaders/cinema.frag");
+        let values: Vec<f64> = shader
+            .split("const mat3 SMPTE170M_TO_BT709 = mat3(")
+            .nth(1)
+            .unwrap()
+            .split(");")
+            .next()
+            .unwrap()
+            .split(',')
+            .map(|v| v.trim().parse().unwrap())
+            .collect();
+        assert_eq!(values.len(), 9);
+        for col in 0..3 {
+            let expected = solve(target, std::array::from_fn(|row| source[row][col]));
+            for row in 0..3 {
+                assert!(
+                    (values[col * 3 + row] - expected[row]).abs() < 1e-6,
+                    "shader coefficient [{row},{col}] does not preserve source XYZ"
+                );
+            }
+        }
+        for row in 0..3 {
+            let white: f64 = (0..3).map(|col| values[col * 3 + row]).sum();
+            assert!(
+                (white - 1.0).abs() < 1e-6,
+                "shader changes the D65 neutral axis"
+            );
+        }
+        assert_eq!(std::mem::size_of::<super::super::Constants>(), 96);
     }
 }

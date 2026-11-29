@@ -24,6 +24,7 @@ struct NativeUpdate {
     full_range: u32,
     chroma_cosited: u32,
     transfer: u32,
+    primaries: u32,
     display_aspect: f64,
     position: f64,
     duration: f64,
@@ -79,6 +80,7 @@ pub struct VideoFrame {
     pub full_range: bool,
     pub chroma_cosited: bool,
     pub transfer: u32,
+    pub primaries: u32,
     pub display_aspect: f32,
 }
 
@@ -95,6 +97,7 @@ impl VideoFrame {
             full_range: u.full_range != 0,
             chroma_cosited: u.chroma_cosited != 0,
             transfer: u.transfer,
+            primaries: u.primaries,
             display_aspect: u.display_aspect as f32,
         })
     }

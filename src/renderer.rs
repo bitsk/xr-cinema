@@ -904,7 +904,9 @@ impl Renderer {
                 ],
                 display: [
                     settings.aspect.clamp(0.01, 100.0),
-                    0.0,
+                    self.video
+                        .as_ref()
+                        .map_or(1.0, |video| video.primaries as f32),
                     self.video
                         .as_ref()
                         .map_or(2.0, |video| video.transfer as f32),

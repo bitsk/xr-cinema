@@ -21,7 +21,6 @@ typedef struct {
 
 typedef struct {
     GstSample *sample;
-
 } CinemaSample;
 
 typedef struct {
@@ -36,7 +35,7 @@ typedef struct {
     uint32_t fourcc;
     uint64_t modifier;
     CinemaPlane planes[2];
-    uint32_t matrix, full_range, chroma_cosited, transfer;
+    uint32_t matrix, full_range, chroma_cosited, transfer, primaries;
     double display_aspect;
     double position, duration;
     int32_t playing, ended;
@@ -310,10 +309,19 @@ static void pull_frame(CinemaMedia *m, CinemaUpdate *out) {
         return;
     }
     const GstVideoColorimetry *color = &drm.vinfo.colorimetry;
-    if (color->primaries != GST_VIDEO_COLOR_PRIMARIES_BT709) {
+    switch (color->primaries) {
+    case GST_VIDEO_COLOR_PRIMARIES_BT709:
+    case GST_VIDEO_COLOR_PRIMARIES_SMPTE170M:
+        out->primaries = color->primaries;
+        break;
+    default: {
+        gchar reason[160];
+        g_snprintf(reason, sizeof(reason), "NV12 primaries have no implemented GPU mapping: GStreamer=%u ISO=%u",
+                   color->primaries, gst_video_color_primaries_to_iso(color->primaries));
         gst_sample_unref(sample);
-        fail_media(m, out, "NV12 source primaries need a supported BT709 color space");
+        fail_media(m, out, reason);
         return;
+    }
     }
     switch (color->matrix) {
     case GST_VIDEO_COLOR_MATRIX_BT601: out->matrix = 0; break;
@@ -328,7 +336,7 @@ static void pull_frame(CinemaMedia *m, CinemaUpdate *out) {
     case GST_VIDEO_TRANSFER_BT709:
     case GST_VIDEO_TRANSFER_BT601:
     case GST_VIDEO_TRANSFER_BT2020_10:
-    case GST_VIDEO_TRANSFER_BT2020_12: out->transfer = 1; break;
+        out->transfer = 1; break;
     case GST_VIDEO_TRANSFER_SRGB: out->transfer = 2; break;
     default:
         gst_sample_unref(sample);
@@ -380,9 +388,9 @@ static void pull_frame(CinemaMedia *m, CinemaUpdate *out) {
     out->modifier = drm.drm_modifier;
     if (!m->decoder[0])
         g_printerr("XR_CINEMA_NV12_EXPORT modifier=0x%016" G_GINT64_MODIFIER "x "
-                   "width=%u height=%u fd0=%d offset0=%" G_GUINT64_FORMAT " stride0=%u "
+                   "width=%u height=%u primaries=%u transfer=%u matrix=%u fd0=%d offset0=%" G_GUINT64_FORMAT " stride0=%u "
                    "fd1=%d offset1=%" G_GUINT64_FORMAT " stride1=%u\n",
-                   out->modifier, out->width, out->height,
+                   out->modifier, out->width, out->height, color->primaries, color->transfer, color->matrix,
                    out->planes[0].fd, out->planes[0].offset, out->planes[0].stride,
                    out->planes[1].fd, out->planes[1].offset, out->planes[1].stride);
     out->display_aspect = (double)out->width / out->height;
