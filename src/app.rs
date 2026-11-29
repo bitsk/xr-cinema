@@ -3,7 +3,7 @@ use crate::{
     control::Server,
     library::Library,
     media::{Media, VideoFrame},
-    panel::{self, Action, Artwork, Panel, Tab},
+    panel::{self, Action, Panel, Tab},
     renderer::{Pixels, Settings},
     xr::Input,
 };
@@ -24,7 +24,6 @@ struct Layout {
     notice: Option<String>,
     hover: Option<Action>,
     dragging: Option<Action>,
-    artwork: Option<Arc<Artwork>>,
 }
 
 const CONTROL_IDLE: Duration = Duration::from_secs(4);
@@ -41,7 +40,6 @@ pub struct App {
     local_library: Option<Arc<Library>>,
     tab: Tab,
     notice: Option<String>,
-    artwork: Option<Arc<Artwork>>,
     new_video: bool,
     aspect: f32,
     panel: Option<Panel>,
@@ -79,7 +77,7 @@ impl App {
                     job.notice.as_deref(),
                     job.hover,
                     job.dragging,
-                    job.artwork.as_deref(),
+                    None,
                 )
                 .map_err(|e| e.to_string());
                 if complete.send((job.epoch, panel)).is_err() {
@@ -97,7 +95,6 @@ impl App {
             tab: Tab::Library,
             notice: None,
             video: None,
-            artwork: None,
             new_video: false,
             aspect: 16. / 9.,
             panel: None,
@@ -156,7 +153,6 @@ impl App {
         self.status.decoded_frames = 0;
         self.status.decoder = None;
         self.video = None;
-        self.artwork = None;
         self.new_video = true;
         self.aspect = 16. / 9.;
         self.tab = Tab::Player;
@@ -513,7 +509,6 @@ impl App {
                 notice: self.notice.clone(),
                 hover: self.hover_action,
                 dragging: self.capture.map(|(action, _)| action),
-                artwork: self.artwork.clone(),
             };
             match self.layout.try_send(layout) {
                 Ok(()) => {
