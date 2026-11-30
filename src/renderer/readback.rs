@@ -27,9 +27,14 @@ struct Readback {
 }
 
 impl Readback {
-    unsafe fn new(extent: vk::Extent2D) -> Result<Self> {
+    unsafe fn new(extent: vk::Extent2D, nv12: bool) -> Result<Self> {
         let entry = Entry::load()?;
-        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_0);
+        let version = if nv12 {
+            vk::API_VERSION_1_1
+        } else {
+            vk::API_VERSION_1_0
+        };
+        let app = vk::ApplicationInfo::default().api_version(version);
         let instance = entry.create_instance(
             &vk::InstanceCreateInfo::default().application_info(&app),
             None,
@@ -48,11 +53,22 @@ impl Readback {
         let queue_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.0])];
-        let device = instance.create_device(
-            physical,
-            &vk::DeviceCreateInfo::default().queue_create_infos(&queue_info),
-            None,
-        )?;
+        let video_extensions = [
+            ash::khr::external_memory_fd::NAME.as_ptr(),
+            ash::ext::external_memory_dma_buf::NAME.as_ptr(),
+            ash::khr::image_format_list::NAME.as_ptr(),
+            ash::ext::image_drm_format_modifier::NAME.as_ptr(),
+            ash::ext::queue_family_foreign::NAME.as_ptr(),
+        ];
+        let mut ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
+            .sampler_ycbcr_conversion(true);
+        let mut create = vk::DeviceCreateInfo::default().queue_create_infos(&queue_info);
+        if nv12 {
+            create = create
+                .enabled_extension_names(&video_extensions)
+                .push_next(&mut ycbcr);
+        }
+        let device = instance.create_device(physical, &create, None)?;
         let queue = device.get_device_queue(family, 0);
         let props = instance.get_physical_device_memory_properties(physical);
         let mut r = Self {
@@ -218,10 +234,109 @@ impl Drop for Readback {
     }
 }
 
+/// Run in the directory containing the clip produced by tests/make_nv12_chart.py.
+#[test]
+#[ignore = "requires V4L2 H.264, a Vulkan DMA-BUF import device and the two-patch chart"]
+fn decoded_smpte170m_pixels() -> Result<()> {
+    use crate::media::Media;
+    use std::time::{Duration, Instant};
+
+    let mut media = Media::new().map_err(anyhow::Error::msg)?;
+    media
+        .open(std::path::Path::new("smpte170m-two-patches.mp4"))
+        .map_err(anyhow::Error::msg)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let frame = loop {
+        let update = media.poll();
+        if let Some(message) = update.error {
+            return Err(anyhow::Error::msg(message));
+        }
+        if let Some(frame) = update.frame {
+            let decoder = update.decoder.context("frame has no decoder identity")?;
+            ensure!(
+                decoder.hardware && decoder.factory == "v4l2h264dec",
+                "expected V4L2 H.264, got {decoder:?}"
+            );
+            break frame;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for a V4L2 frame"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!((frame.width, frame.height), (1280, 720));
+    assert_eq!(frame.fourcc, u32::from_le_bytes(*b"NV12"));
+    assert_eq!(
+        (
+            frame.matrix,
+            frame.transfer,
+            frame.primaries,
+            frame.full_range
+        ),
+        (0, 1, 4, false)
+    );
+
+    let target = unsafe { Readback::new(EXTENT, true)? };
+    let mut renderer = Renderer::new(
+        &target.instance,
+        &target.device,
+        target.physical,
+        target.family,
+        target.queue,
+        FORMAT,
+        EXTENT,
+        &[(target.image, 2)],
+    )?;
+    let eye = Eye {
+        orientation: [0., 0., 0., 1.],
+        position: [0.; 3],
+        fov: [-0.8, 0.8, 0.65, -0.65],
+    };
+    let settings = Settings {
+        projection: 1,
+        stereo: 1,
+        swap_eyes: false,
+        cinema: false,
+        panel_visible: false,
+        panel_opacity: 0.,
+        hands: Default::default(),
+        aspect: 8. / 9.,
+    };
+    renderer.render_nv12([0, 0], [eye; 2], settings, Some(Some(&frame)), None)?;
+    renderer.complete()?;
+    let pixels = unsafe { target.pixels()? };
+
+    // See the fixture generator for the independent colorimetry and rounding bounds.
+    let bounds = [
+        ([191, 53, 154, 255], [194, 55, 158, 255]),
+        ([80, 187, 66, 255], [83, 190, 70, 255]),
+    ];
+    for (eye, (low, high)) in bounds.into_iter().enumerate() {
+        let mut observed_min = [u8::MAX; 4];
+        let mut observed_max = [u8::MIN; 4];
+        for y in HEIGHT / 2 - 4..HEIGHT / 2 + 4 {
+            for x in WIDTH / 2 - 4..WIDTH / 2 + 4 {
+                let pixel = pixels[(eye * (HEIGHT * WIDTH) as usize) + (y * WIDTH + x) as usize];
+                for ch in 0..4 {
+                    observed_min[ch] = observed_min[ch].min(pixel[ch]);
+                    observed_max[ch] = observed_max[ch].max(pixel[ch]);
+                }
+            }
+        }
+        eprintln!("XR_CINEMA_COLOR eye={eye} roi=8x8 min={observed_min:?} max={observed_max:?} expected_min={low:?} expected_max={high:?}");
+        assert!(
+            (0..4).all(|ch| observed_min[ch] >= low[ch] && observed_max[ch] <= high[ch]),
+            "eye {eye} sample outside the chart quantization limits"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a Vulkan ICD, e.g. Mesa lavapipe"]
 fn stereo_pixels() -> Result<()> {
-    let target = unsafe { Readback::new(EXTENT)? };
+    let target = unsafe { Readback::new(EXTENT, false)? };
     let mut renderer = Renderer::new(
         &target.instance,
         &target.device,
@@ -502,7 +617,7 @@ fn controller_pixels() -> Result<()> {
         width: 480,
         height: 300,
     };
-    let target = unsafe { Readback::new(extent)? };
+    let target = unsafe { Readback::new(extent, false)? };
     let mut renderer = Renderer::new(
         &target.instance,
         &target.device,
@@ -741,7 +856,7 @@ fn controller_pixels() -> Result<()> {
             width: 1920,
             height: 1200,
         };
-        let target = unsafe { Readback::new(extent)? };
+        let target = unsafe { Readback::new(extent, false)? };
         let mut renderer = Renderer::new(
             &target.instance,
             &target.device,
