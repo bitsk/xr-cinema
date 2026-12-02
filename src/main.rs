@@ -45,6 +45,7 @@ fn main() -> Result<()> {
         env::set_var("XDG_RUNTIME_DIR", dir);
     }
     let mut args = env::args_os().skip(1).peekable();
+    let launch_demo = args.peek().is_none();
     let socket = control::default_socket();
     if args.peek().is_some_and(|a| a == "ctl") {
         args.next();
@@ -141,6 +142,11 @@ fn main() -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+    // Only the newly owned interactive session starts the built-in film.
+    // Invoking the launcher again reveals the existing controls without a seek.
+    if launch_demo {
+        files.push(demos::by_id("flat2d")?.path());
+    }
     let mut app = App::new(
         server,
         &dir.unwrap_or_else(library::default_directory),

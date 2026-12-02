@@ -45,8 +45,11 @@ pub fn build() {
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let object = out.join("media.o");
+    let target_cc = format!("CC_{}", env::var("TARGET").unwrap().replace('-', "_"));
+    println!("cargo:rerun-if-env-changed={target_cc}");
+    let compiler = env::var_os(target_cc).or_else(|| env::var_os("CC"));
     run(
-        Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        Command::new(compiler.unwrap_or_else(|| "cc".into()))
             .args(["-std=c11", "-Wall", "-Wextra", "-O2", "-fPIC"])
             .args(flags("--cflags"))
             .args(["-c", "native/media.c", "-o"])
