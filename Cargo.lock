@@ -643,7 +643,6 @@ dependencies = [
 [[package]]
 name = "xr-app-sdk"
 version = "1.0.0"
-source = "git+https://github.com/bitsk/xr-files?rev=7b036c76c06699744adc19aa4f38bd7d62e8cf68#7b036c76c06699744adc19aa4f38bd7d62e8cf68"
 dependencies = [
  "anyhow",
  "serde",
