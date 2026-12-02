@@ -798,7 +798,7 @@ fn controller_pixels() -> Result<()> {
             io::Write,
             process::{Command, Stdio},
         };
-        let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/环行星.webm");
+        let media = crate::demos::asset_root().join("环行星.webm");
         let decoded = Command::new("ffmpeg")
             .args(["-v", "error", "-threads", "1", "-ss", "4", "-i"])
             .arg(&media)

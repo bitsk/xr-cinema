@@ -25,13 +25,16 @@ pub fn catalog() -> &'static [Demo] {
     })
 }
 
-fn asset_root() -> &'static Path {
+pub(crate) fn asset_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
         let installed = std::env::current_exe()
             .ok()
             .and_then(|p| Some(p.parent()?.parent()?.join("share/xr-cinema")));
+        #[cfg(debug_assertions)]
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        #[cfg(not(debug_assertions))]
+        let source = PathBuf::from("assets");
         let root = installed
             .filter(|p| p.join("demos/catalog.json").is_file())
             .unwrap_or(source);
