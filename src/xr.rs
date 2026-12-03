@@ -261,15 +261,16 @@ pub fn run(app: &mut App) -> Result<()> {
     let extent = vk::Extent2D {
         width: views[0]
             .recommended_image_rect_width
-            .max(views[1].recommended_image_rect_width)
+            .min(views[1].recommended_image_rect_width)
             .min(views[0].max_image_rect_width)
             .min(views[1].max_image_rect_width),
         height: views[0]
             .recommended_image_rect_height
-            .max(views[1].recommended_image_rect_height)
+            .min(views[1].recommended_image_rect_height)
             .min(views[0].max_image_rect_height)
             .min(views[1].max_image_rect_height),
     };
+    eprintln!("Cinema projection: {blend:?}, {} × {} per eye", extent.width, extent.height);
     let rect = xr::Rect2Di {
         offset: xr::Offset2Di { x: 0, y: 0 },
         extent: xr::Extent2Di {
